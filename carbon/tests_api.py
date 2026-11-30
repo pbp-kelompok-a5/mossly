@@ -1,7 +1,8 @@
-"""Periksa kontrak, isolasi pemilik, filter, dan pagination Carbon CP1."""
+"""Periksa kontrak, isolasi pemilik, filter, pagination, dan penulisan Carbon."""
 
 from datetime import timedelta
 from decimal import Decimal
+from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
 from rest_framework.authtoken.models import Token
@@ -9,6 +10,7 @@ from rest_framework.test import APITestCase
 
 from .dates import at_start_of_day, today
 from .models import EmissionFactor, TransportMode, Trip
+from .services import location_token
 
 
 class CarbonCheckpointOneTests(APITestCase):
@@ -150,6 +152,79 @@ class CarbonCheckpointOneTests(APITestCase):
         self.assertNotIn('route_geometry', trip)
         self.assertNotIn('legacy_calculation', trip)
 
-    def test_checkpoint_one_endpoints_are_read_only(self):
-        for endpoint in ('modes', 'trips'):
-            self.assertEqual(self.client.post(f'/api/v1/carbon/{endpoint}/', {}).status_code, 405)
+    def test_modes_remains_read_only(self):
+        self.assertEqual(self.client.post('/api/v1/carbon/modes/', {}).status_code, 405)
+
+    def test_mobile_trip_workflow_reuses_the_web_calculation_and_persists(self):
+        prefix = '/api/v1/carbon/'
+        self.client.force_authenticate(user=None)
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {Token.objects.create(user=self.owner).key}')
+        locations = {
+            'origin': {'name': 'Universitas Indonesia', 'lat': -6.36, 'lon': 106.83},
+            'destination': {'name': 'Stasiun Pondok Cina', 'lat': -6.37, 'lon': 106.83},
+        }
+        route = {
+            'distance_km': Decimal('2.500'), 'duration_s': 360, 'duration_minutes': 6,
+            'route_geometry': {'type': 'LineString', 'coordinates': [[106.83, -6.36], [106.83, -6.37]]},
+        }
+        payload = {'mode': 'mobil', 'trip_date': today().isoformat(), 'distance_km': 99}
+        with patch('carbon.views.geocode_search', return_value=[locations['origin']]), \
+             patch('carbon.views.reverse_geocode', return_value=locations['destination']), \
+             patch('carbon.views.calculate_route', return_value=route) as routing:
+            origin_response = self.client.get(prefix + 'geocode/', {'q': 'Universitas'})
+            destination_response = self.client.get(prefix + 'reverse/', {'lat': -6.37, 'lon': 106.83})
+            self.assertEqual(origin_response.status_code, 200)
+            self.assertEqual(destination_response.status_code, 200)
+            for field, location in (
+                ('origin', origin_response.json()['results'][0]),
+                ('destination', destination_response.json()),
+            ):
+                payload.update({
+                    field + '_label': location['name'],
+                    field + '_lat': location['lat'],
+                    field + '_lng': location['lon'],
+                    field + '_token': location['location_token'],
+                })
+
+            preview = self.client.get(prefix + 'route/', {
+                'mode': 'mobil', 'date': today().isoformat(),
+                'olat': -6.36, 'olon': 106.83, 'dlat': -6.37, 'dlon': 106.83,
+            })
+            self.assertEqual(preview.status_code, 200)
+            created = self.client.post(prefix + 'trips/', payload, format='json')
+            self.assertEqual(created.status_code, 201, created.data)
+            self.assertEqual(created.json()['distance_km'], 2.5)
+            self.assertEqual(created.json()['emission_kg'], preview.json()['co2e_kg'])
+            trip_id = created.data['id']
+            detail = f'{prefix}trips/{trip_id}/'
+            self.assertEqual(self.client.get(detail).json()['route_geometry'], route['route_geometry'])
+            self.assertEqual(Trip.objects.get(pk=trip_id).user, self.owner)
+
+            updated = self.client.patch(detail, {'note': 'Perjalanan ke kampus'}, format='json')
+            self.assertEqual(updated.status_code, 200, updated.data)
+            self.assertEqual(updated.json()['note'], 'Perjalanan ke kampus')
+            self.assertEqual(routing.call_count, 2)
+
+        self.assertEqual(self.client.delete(detail).status_code, 204)
+        self.assertEqual(self.client.get(prefix + 'trips/').json()['summary']['total_trips'], 0)
+
+    def test_location_token_from_another_user_cannot_save_a_trip(self):
+        origin = {'name': 'UI', 'lat': -6.36, 'lon': 106.83}
+        destination = {'name': 'Pondok Cina', 'lat': -6.37, 'lon': 106.83}
+        response = self.client.post('/api/v1/carbon/trips/', {
+            'mode': 'mobil', 'trip_date': today().isoformat(),
+            'origin_label': origin['name'], 'origin_lat': origin['lat'], 'origin_lng': origin['lon'],
+            'origin_token': location_token(origin, self.other.pk),
+            'destination_label': destination['name'], 'destination_lat': destination['lat'],
+            'destination_lng': destination['lon'], 'destination_token': location_token(destination, self.owner.pk),
+        }, format='json')
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('origin_label', response.json())
+        self.assertFalse(Trip.objects.filter(user=self.owner).exists())
+
+    def test_other_users_cannot_change_or_delete_a_trip(self):
+        trip = self.trip(user=self.other)
+        url = f'/api/v1/carbon/trips/{trip.pk}/'
+        self.assertEqual(self.client.patch(url, {'note': 'Bukan pemilik'}, format='json').status_code, 404)
+        self.assertEqual(self.client.delete(url).status_code, 404)
+        self.assertTrue(Trip.objects.filter(pk=trip.pk).exists())

@@ -1,13 +1,22 @@
-"""Dua endpoint DRF Carbon untuk Checkpoint 1, tanpa mengubah API web lama."""
+"""Endpoint DRF Carbon untuk klien Flutter."""
 
+from collections.abc import Mapping
+
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.paginator import EmptyPage, Paginator
+from django.db import transaction
+from django.shortcuts import get_object_or_404
+from rest_framework import status
 from rest_framework.decorators import api_view
-from rest_framework.exceptions import NotFound
+from rest_framework.exceptions import NotFound, ValidationError
 from rest_framework.response import Response
 
+from . import views
+from .forms import TripForm
 from .models import TransportMode
+from .services import GeoapifyError, get_primary_mode
 from .serializers import (
-    TransportModeSerializer, TripHistoryQuerySerializer, TripHistorySerializer,
+    TransportModeSerializer, TripDetailSerializer, TripHistoryQuerySerializer, TripHistorySerializer,
 )
 from .views import _filter_trips, _summary, _user_trips
 
@@ -24,11 +33,18 @@ PAGE_SIZE = 20
 @api_view(['GET'])
 def mode_list(request):
     modes = TransportMode.objects.filter(is_active=True).order_by('id')
-    return Response({'modes': TransportModeSerializer(modes, many=True).data})
+    preferred = get_primary_mode(request.user)
+    return Response({
+        'modes': TransportModeSerializer(modes, many=True).data,
+        'preferred_mode': preferred.code if preferred else None,
+    })
 
 
-@api_view(['GET'])
+@api_view(['GET', 'POST'])
 def trip_list(request):
+    if request.method == 'POST':
+        return _write_trip(request)
+
     query = TripHistoryQuerySerializer(data=request.query_params)
     query.is_valid(raise_exception=True)
     filters = query.validated_data
@@ -61,3 +77,67 @@ def trip_list(request):
         'filters': {'mode': filters['mode'], 'sort': filters['sort']},
         'emission_metric': 'CO2e',
     })
+
+
+@api_view(['GET', 'PATCH', 'DELETE'])
+def trip_detail(request, pk):
+    trips = _user_trips(request.user)
+    if request.method == 'GET':
+        return Response(TripDetailSerializer(get_object_or_404(trips, pk=pk)).data)
+
+    with transaction.atomic():
+        trip = get_object_or_404(trips.select_for_update(), pk=pk)
+        if request.method == 'DELETE':
+            trip.delete()
+            return Response(status=status.HTTP_204_NO_CONTENT)
+        return _write_trip(request, trip)
+
+
+def _write_trip(request, trip=None):
+    if not isinstance(request.data, Mapping):
+        raise ValidationError({'detail': 'Kirim data perjalanan sebagai objek JSON.'})
+    form = TripForm(instance=trip, user=request.user)
+    values = {name: form.initial.get(name) for name in form.fields} if trip else {}
+    for name in form.fields:
+        if name not in request.data:
+            continue
+        value = request.data[name]
+        if value is not None and type(value) not in (str, int, float):
+            raise ValidationError({name: ['Nilai tidak valid.']})
+        values[name] = value
+
+    form = TripForm(values, instance=trip, user=request.user)
+    if not form.is_valid():
+        raise ValidationError({name: list(errors) for name, errors in form.errors.items()})
+
+    is_new = trip is None
+    trip = form.save(commit=False)
+    trip.user = request.user
+    try:
+        views.prepare_trip(form, request.user, trip)
+    except GeoapifyError as error:
+        return Response({'detail': str(error), 'code': error.code}, status=error.status)
+    except (DjangoValidationError, ValueError) as error:
+        message = ' '.join(error.messages) if isinstance(error, DjangoValidationError) else str(error)
+        raise ValidationError({'detail': message}) from error
+
+    trip.save()
+    return Response(
+        TripDetailSerializer(trip).data,
+        status=status.HTTP_201_CREATED if is_new else status.HTTP_200_OK,
+    )
+
+
+@api_view(['GET'])
+def geocode(request):
+    return views.api_geocode(request)
+
+
+@api_view(['GET'])
+def reverse_geocode(request):
+    return views.api_reverse_geocode(request)
+
+
+@api_view(['GET'])
+def route_preview(request):
+    return views.api_route(request)

@@ -110,6 +110,25 @@ def _form_context(form):
     }}
 
 
+def prepare_trip(form, user, trip):
+    """Hitung ulang rute dan emisi hanya jika input terkait berubah."""
+    if form.route_changed:
+        mode = get_mode(trip.mode.code)
+        factor = get_emission_factor(mode, trip.trip_date)
+        check_api_limit(user)
+        route = calculate_route(
+            trip.origin_lat, trip.origin_lng,
+            trip.destination_lat, trip.destination_lng, mode.geoapify_profile,
+        )
+        trip.distance_km = route['distance_km']
+        trip.distance_source = Trip.DistanceSource.ROUTING
+        trip.duration_s = route['duration_s']
+        trip.route_geometry = route['route_geometry']
+        trip.emission_factor = factor
+        trip.emission_kg = calculate_emission(trip.distance_km, factor.kg_co2e_per_km)
+    trip.full_clean()
+
+
 @login_required
 @require_http_methods(['GET', 'POST'])
 def trip_form(request, pk=None):
@@ -121,19 +140,7 @@ def trip_form(request, pk=None):
         trip = form.save(commit=False)
         trip.user = request.user
         try:
-            # Tanggal ikut menentukan versi faktor; edit catatan saja tetap tanpa API.
-            if form.route_changed:
-                mode = get_mode(trip.mode.code)
-                factor = get_emission_factor(mode, trip.trip_date)
-                check_api_limit(request.user)
-                route = calculate_route(trip.origin_lat, trip.origin_lng, trip.destination_lat, trip.destination_lng, mode.geoapify_profile)
-                trip.distance_km = route['distance_km']
-                trip.distance_source = Trip.DistanceSource.ROUTING
-                trip.duration_s = route['duration_s']
-                trip.route_geometry = route['route_geometry']
-                trip.emission_factor = factor
-                trip.emission_kg = calculate_emission(trip.distance_km, factor.kg_co2e_per_km)
-            trip.full_clean()
+            prepare_trip(form, request.user, trip)
         except (GeoapifyError, ValueError) as error:
             form.add_error(None, str(error))
         except ValidationError as error:
