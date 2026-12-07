@@ -12,7 +12,8 @@ from rest_framework.response import Response
 
 from . import services
 from .serializers import (
-    HabitSerializer, HabitWriteSerializer, GoalSerializer, GoalDetailSerializer, GoalWriteSerializer,
+    HabitSerializer, HabitWriteSerializer, GoalSerializer, GoalDetailSerializer,
+    GoalProgressSerializer, GoalWriteSerializer,
 )
 from .models import Goal, Habit # Goal untuk validasi kategori
 
@@ -160,3 +161,29 @@ def goal_detail(request, pk):
         user=request.user,
     )
     return Response(GoalDetailSerializer(goal, context={"today": today}).data)
+
+
+# Catat progres goal + tanda kalau target baru tercapai
+@api_view(["POST"])
+def goal_log_progress(request, pk):
+    """POST /api/v1/goals/<id>/progress/ — tambah satu log progres."""
+    goal = get_object_or_404(Goal, pk=pk, user=request.user)
+    serializer = GoalProgressSerializer(data=request.data, context={"goal": goal})
+    serializer.is_valid(raise_exception=True)  # gagal → 400 berisi pesan per field
+    try:
+        # menandai lewat deadline, menyimpan log,
+        # dan membuat event "goal selesai" untuk Dashboard bila target tercapai.
+        event = services.log_goal_progress(
+            goal, serializer.validated_data["amount"], serializer.validated_data.get("note", "")
+        )
+    except DjangoValidationError as error:
+        # Goal sudah selesai / lewat deadline → 400 dengan pesan dari services.py.
+        raise ValidationError({"detail": error.messages[0]})
+    goal = Goal.objects.prefetch_related("checklist_items", "progress_logs").get(pk=goal.pk)
+    return Response(
+        {
+            "goal": GoalDetailSerializer(goal, context={"today": services.local_today()}).data,
+            "goal_completed": event is not None,
+        },
+        status=status.HTTP_201_CREATED,
+    )

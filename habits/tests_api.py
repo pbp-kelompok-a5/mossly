@@ -7,6 +7,7 @@ from datetime import timedelta
 from decimal import Decimal
 
 from django.urls import reverse
+from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APITestCase
 
@@ -717,6 +718,142 @@ class GoalDetailApiTests(FrozenClockMixin, APITestCase):
         self.assertEqual(patch.status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
         self.assertEqual(delete.status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
         self.assertTrue(Goal.objects.filter(pk=self.goal.pk, title="Naik transportasi umum 20 kali").exists())
+
+
+class GoalProgressApiTests(FrozenClockMixin, APITestCase):
+    def setUp(self):
+        super().setUp()
+        self.user = make_user("tania")
+        self.goal = make_goal(self.user)  # target 20 kali, deadline 4 hari lagi
+        self.client.force_authenticate(user=self.user)
+
+    def url(self, goal):
+        return reverse("habits_api:goal-progress", args=[goal.pk])
+
+    def post(self, goal=None, **data):
+        return self.client.post(self.url(goal or self.goal), data, format="json")
+
+    def test_log_progress(self):
+        response = self.post(amount=2, note="Ke kampus PP")
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        data = response.json()
+        self.assertFalse(data["goal_completed"])
+        self.assertEqual(data["goal"]["id"], self.goal.pk)
+        self.assertEqual(data["goal"]["progress"], 2.0)
+        self.assertEqual(data["goal"]["percent"], 10)
+        log = GoalProgressLog.objects.get(goal=self.goal)
+        # Log baru langsung ada di detail goal yang dibalas. logged_at diambil
+        # dari log tersimpan: default=timezone.now di model tidak ikut dibekukan
+        # oleh FrozenClockMixin, jadi isinya jam sungguhan.
+        self.assertEqual(data["goal"]["progress_logs"], [
+            {"id": log.pk, "amount": 2.0, "note": "Ke kampus PP",
+             "logged_at": timezone.localtime(log.logged_at).isoformat()},
+        ])
+
+    def test_note_is_optional(self):
+        response = self.post(amount=1)
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(GoalProgressLog.objects.get().note, "")
+
+    def test_reaching_target_completes_goal(self):
+        GoalProgressLog.objects.create(goal=self.goal, amount=Decimal("18"))
+
+        response = self.post(amount=2)
+
+        data = response.json()
+        self.assertTrue(data["goal_completed"])
+        self.assertEqual(data["goal"]["status"], "completed")
+        self.assertEqual(data["goal"]["completed_at"], "2026-10-26T12:00:00+07:00")
+        # Event untuk Dashboard tercatat, karena lewat services.log_goal_progress.
+        self.assertTrue(SustainabilityEvent.objects.filter(
+            goal=self.goal, event_type=SustainabilityEvent.EventType.GOAL_COMPLETED
+        ).exists())
+
+    def test_completed_goal_is_rejected(self):
+        done = make_goal(self.user, status=Goal.Status.COMPLETED, completed_at=FIXED_NOW)
+
+        response = self.post(done, amount=1)
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(response.json(), {"detail": "Progres hanya bisa dicatat untuk goal yang masih aktif."})
+        self.assertFalse(done.progress_logs.exists())
+
+    def test_overdue_goal_is_expired_and_rejected(self):
+        overdue = make_goal(self.user, deadline=days_ago(1))
+
+        response = self.post(overdue, amount=1)
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(response.json(), {"detail": "Progres hanya bisa dicatat untuk goal yang masih aktif."})
+        overdue.refresh_from_db()
+        self.assertEqual(overdue.status, Goal.Status.EXPIRED)
+        self.assertFalse(overdue.progress_logs.exists())
+
+    def test_decimal_amount_for_kg(self):
+        kg_goal = make_goal(self.user, unit=Goal.Unit.KG_CO2E, target_value=10)
+
+        response = self.post(kg_goal, amount="0.75")
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(response.json()["goal"]["progress"], 0.75)
+
+    def test_fraction_for_whole_unit_is_rejected(self):
+        response = self.post(amount=1.5)
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(response.json(), {"amount": ["Untuk satuan kali atau hari, isi dengan bilangan bulat."]})
+        self.assertFalse(GoalProgressLog.objects.exists())
+
+    def test_missing_amount_is_rejected(self):
+        response = self.client.post(self.url(self.goal), {}, format="json")
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(response.json(), {"amount": ["Isi jumlah progres."]})
+
+    def test_invalid_amounts_are_rejected(self):
+        kg_goal = make_goal(self.user, unit=Goal.Unit.KG_CO2E, target_value=10)
+        cases = {
+            0: "Jumlah progres harus lebih dari 0.",
+            "abc": "Jumlah progres harus berupa angka.",
+            "1.234": "Maksimal 2 angka di belakang koma.",
+        }
+        for amount, message in cases.items():
+            with self.subTest(amount=amount):
+                response = self.post(kg_goal, amount=amount)
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertEqual(response.json(), {"amount": [message]})
+
+    def test_note_too_long_is_rejected(self):
+        response = self.post(amount=1, note="a" * 201)
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(response.json(), {"note": ["Catatan maksimal 200 karakter."]})
+
+    def test_requires_login(self):
+        self.client.force_authenticate(user=None)
+
+        response = self.post(amount=1)
+
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertFalse(GoalProgressLog.objects.exists())
+
+    def test_other_users_goal_is_not_found(self):
+        other = make_goal(make_user("orang_lain"))
+
+        response = self.post(other, amount=1)
+
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+        self.assertFalse(other.progress_logs.exists())
+
+    def test_missing_goal_is_not_found(self):
+        response = self.client.post(reverse("habits_api:goal-progress", args=[99999]), {"amount": 1}, format="json")
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_get_is_not_allowed(self):
+        response = self.client.get(self.url(self.goal))
+        self.assertEqual(response.status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
 
 
 class HabitCheckInApiTests(FrozenClockMixin, APITestCase):

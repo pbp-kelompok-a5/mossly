@@ -10,4 +10,5 @@ urlpatterns = [
     path("habits/<int:pk>/undo/", api_views.habit_undo_check_in, name="habit-undo"),
     path("goals/", api_views.goal_list, name="goal-list"),
     path("goals/<int:pk>/", api_views.goal_detail, name="goal-detail"),
+    path("goals/<int:pk>/progress/", api_views.goal_log_progress, name="goal-progress"),
 ]

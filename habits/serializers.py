@@ -206,6 +206,46 @@ class GoalDetailSerializer(GoalSerializer):
         fields = GoalSerializer.Meta.fields + ["progress_logs"]
 
 
+class GoalProgressSerializer(serializers.ModelSerializer):
+    """Input untuk mencatat progres goal.
+
+    Aturan dan pesan error sama dengan GoalProgressForm di web. View wajib
+    mengirim context "goal" supaya jumlahnya bisa dicek sesuai satuan goal.
+    Serializer ini hanya memvalidasi; penyimpanan lewat services.log_goal_progress.
+    """
+
+    amount = serializers.DecimalField(
+        max_digits=8,
+        decimal_places=2,
+        min_value=Decimal("0.01"),
+        error_messages={
+            "required": "Isi jumlah progres.",
+            "null": "Isi jumlah progres.",
+            "invalid": "Jumlah progres harus berupa angka.",
+            "min_value": "Jumlah progres harus lebih dari 0.",
+            "max_digits": "Jumlah progres terlalu besar.",
+            "max_decimal_places": "Maksimal 2 angka di belakang koma.",
+            "max_whole_digits": "Jumlah progres terlalu besar.",
+            "max_string_length": "Jumlah progres terlalu besar.",
+        },
+    )
+
+    class Meta:
+        model = GoalProgressLog
+        fields = ["amount", "note"]
+        extra_kwargs = {
+            "note": {"error_messages": {"max_length": "Catatan maksimal 200 karakter."}},
+        }
+
+    def validate_amount(self, amount):
+        # kali/hari harus bilangan bulat.
+        try:
+            services.check_amount(self.context["goal"].unit, amount)
+        except DjangoValidationError as error:
+            raise serializers.ValidationError(error.messages[0])
+        return amount
+
+
 class GoalWriteSerializer(serializers.ModelSerializer):
     """Input untuk membuat goal beserta checklist-nya.
 
