@@ -1,11 +1,14 @@
 """Serializer DRF modul Sustainable Habit & Goal Tracker."""
 from decimal import Decimal
 
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db import transaction
 from django.utils.html import strip_tags
 from rest_framework import serializers
 
 from . import services
 from .display import ICON_TINTS
+from .forms import CHECKLIST_LABEL_MAX, MAX_CHECKLIST_ITEMS
 from .models import Habit, Goal, GoalChecklistItem
 
 ALL_WEEKDAYS = list(range(7))  # 0 = Senin
@@ -178,3 +181,120 @@ class GoalSerializer(serializers.ModelSerializer):
 
     def get_is_near_deadline(self, goal):
         return services.is_near_deadline(goal, self._progress(goal), self.context["today"])
+
+
+class GoalWriteSerializer(serializers.ModelSerializer):
+    """Input untuk membuat goal beserta checklist-nya.
+
+    Aturan dan pesan error sama dengan GoalForm di web. status, completed_at,
+    dan field hitungan tidak diterima dari aplikasi. Balasan ke aplikasi
+    memakai GoalSerializer, bukan serializer ini.
+    """
+
+    target_value = serializers.DecimalField(
+        max_digits=8,
+        decimal_places=2,
+        min_value=Decimal("0.01"),
+        error_messages={
+            "required": "Target wajib diisi.",
+            "null": "Target wajib diisi.",
+            "invalid": "Target harus berupa angka.",
+            "min_value": "Target harus lebih dari 0.",
+            "max_digits": "Target terlalu besar.",
+            "max_decimal_places": "Target maksimal 2 angka di belakang koma.",
+            "max_whole_digits": "Target terlalu besar.",
+            "max_string_length": "Target terlalu besar.",
+        },
+    )
+    # Daftar label teks; isinya diperiksa di validate_checklist supaya pesan
+    # error tetap satu daftar, bukan per nomor item.
+    checklist = serializers.ListField(
+        required=False,
+        write_only=True,
+        error_messages={
+            "not_a_list": "Checklist harus berupa daftar.",
+            "null": "Checklist harus berupa daftar.",
+        },
+    )
+
+    class Meta:
+        model = Goal
+        fields = ["title", "category", "target_value", "unit", "start_date", "deadline", "checklist"]
+        extra_kwargs = {
+            "title": {"error_messages": {
+                "required": "Nama goal wajib diisi.",
+                "blank": "Nama goal wajib diisi.",
+                "null": "Nama goal wajib diisi.",
+                "max_length": "Nama goal maksimal 120 karakter.",
+            }},
+            "category": {"error_messages": {
+                "required": "Pilih kategori goal.",
+                "null": "Pilih kategori goal.",
+                "invalid_choice": "Pilihan kategori tidak valid.",
+            }},
+            # Di model punya default, tapi di form web wajib dipilih.
+            "unit": {"required": True, "error_messages": {
+                "required": "Pilih satuan.",
+                "null": "Pilih satuan.",
+                "invalid_choice": "Pilihan satuan tidak valid.",
+            }},
+            # Opsional; kalau tidak dikirim, diisi hari ini di validate().
+            "start_date": {"error_messages": {
+                "null": "Tanggal tidak valid.",
+                "invalid": "Tanggal tidak valid.",
+            }},
+            "deadline": {"error_messages": {
+                "required": "Deadline wajib diisi.",
+                "null": "Deadline wajib diisi.",
+                "invalid": "Tanggal tidak valid.",
+            }},
+        }
+
+    def validate_title(self, value):
+        # Sama dengan GoalForm.clean_title: buang tag HTML.
+        title = strip_tags(value).strip()
+        if not title:
+            raise serializers.ValidationError("Nama goal tidak boleh hanya berisi tag HTML.")
+        return title
+
+    def validate_checklist(self, labels):
+        # Sama dengan GoalForm: label di-trim, label kosong dibuang.
+        if not all(isinstance(label, str) for label in labels):
+            raise serializers.ValidationError("Setiap item checklist harus berupa teks.")
+        labels = [label.strip() for label in labels if label.strip()]
+        if len(labels) > MAX_CHECKLIST_ITEMS:
+            raise serializers.ValidationError(f"Checklist maksimal {MAX_CHECKLIST_ITEMS} item.")
+        if any(len(label) > CHECKLIST_LABEL_MAX for label in labels):
+            raise serializers.ValidationError(
+                f"Setiap item checklist maksimal {CHECKLIST_LABEL_MAX} karakter."
+            )
+        return labels
+
+    def validate(self, attrs):
+        today = services.local_today()
+        attrs.setdefault("start_date", today)
+        start, deadline = attrs["start_date"], attrs["deadline"]
+        errors = {}
+        # Urutan sama dengan web: Goal.clean() dulu, lalu GoalForm.clean().
+        if deadline < start:
+            errors["deadline"] = "Deadline tidak boleh sebelum tanggal mulai."
+        elif deadline < today:
+            errors["deadline"] = "Deadline tidak boleh di masa lalu."
+        try:
+            services.check_amount(attrs["unit"], attrs["target_value"])
+        except DjangoValidationError as error:
+            errors["target_value"] = error.messages[0]
+        if errors:
+            raise serializers.ValidationError(errors)
+        return attrs
+
+    @transaction.atomic
+    def create(self, validated_data):
+        # Goal dan checklist tersimpan bersama, atau tidak sama sekali.
+        labels = validated_data.pop("checklist", [])
+        goal = super().create(validated_data)
+        GoalChecklistItem.objects.bulk_create(
+            GoalChecklistItem(goal=goal, label=label, position=position)
+            for position, label in enumerate(labels)
+        )
+        return goal

@@ -469,6 +469,166 @@ class GoalListApiTests(FrozenClockMixin, APITestCase):
         self.assertEqual(response.json(), {"category": ["Pilihan kategori tidak valid."]})
 
 
+class GoalCreateApiTests(FrozenClockMixin, APITestCase):
+    url = reverse("habits_api:goal-list")
+
+    def setUp(self):
+        super().setUp()
+        self.user = make_user("tania")
+        self.client.force_authenticate(user=self.user)
+
+    def post(self, **fields):
+        data = {
+            "title": "Naik transportasi umum 20 kali",
+            "category": "transportasi",
+            "target_value": 20,
+            "unit": "kali",
+            "deadline": (TODAY + timedelta(days=29)).isoformat(),
+        }
+        data.update(fields)
+        return self.client.post(self.url, data, format="json")
+
+    def test_create_goal_with_checklist(self):
+        response = self.post(start_date="2026-10-20", checklist=["Isi saldo kartu", "Cek jadwal KRL"])
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        goal = Goal.objects.get(user=self.user)
+        first, second = goal.checklist_items.all()
+        self.assertEqual(response.json(), {
+            "id": goal.pk,
+            "title": "Naik transportasi umum 20 kali",
+            "category": "transportasi",
+            "target_value": 20.0,
+            "unit": "kali",
+            "start_date": "2026-10-20",
+            "deadline": "2026-11-24",
+            "status": "active",
+            "progress": 0.0,
+            "percent": 0,
+            "days_left": 29,
+            "is_near_deadline": False,
+            "completed_at": None,
+            "checklist": [
+                {"id": first.pk, "label": "Isi saldo kartu", "is_done": False},
+                {"id": second.pk, "label": "Cek jadwal KRL", "is_done": False},
+            ],
+        })
+        self.assertEqual([first.position, second.position], [0, 1])
+
+    def test_start_date_defaults_to_today(self):
+        response = self.post()
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(response.json()["start_date"], "2026-10-26")
+        self.assertEqual(response.json()["checklist"], [])
+
+    def test_checklist_labels_are_trimmed_and_blanks_dropped(self):
+        self.post(checklist=["  Isi saldo kartu  ", "", "   "])
+
+        self.assertEqual(list(GoalChecklistItem.objects.values_list("label", flat=True)), ["Isi saldo kartu"])
+
+    def test_decimal_target_for_kg(self):
+        response = self.post(target_value="10.5", unit="kg_co2e")
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(response.json()["target_value"], 10.5)
+        self.assertEqual(Goal.objects.get().target_value, Decimal("10.50"))
+
+    def test_html_is_removed_from_title(self):
+        self.post(title="<b>Naik KRL</b>")
+        self.assertEqual(Goal.objects.get().title, "Naik KRL")
+
+    def test_title_with_only_html_is_rejected(self):
+        response = self.post(title="<b></b>")
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(response.json(), {"title": ["Nama goal tidak boleh hanya berisi tag HTML."]})
+
+    def test_missing_fields_are_rejected(self):
+        response = self.client.post(self.url, {}, format="json")
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(response.json(), {
+            "title": ["Nama goal wajib diisi."],
+            "category": ["Pilih kategori goal."],
+            "target_value": ["Target wajib diisi."],
+            "unit": ["Pilih satuan."],
+            "deadline": ["Deadline wajib diisi."],
+        })
+        self.assertFalse(Goal.objects.exists())
+
+    def test_invalid_values_are_rejected(self):
+        response = self.post(category="ngawur", unit="liter", target_value=0, deadline="besok")
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(response.json(), {
+            "category": ["Pilihan kategori tidak valid."],
+            "unit": ["Pilihan satuan tidak valid."],
+            "target_value": ["Target harus lebih dari 0."],
+            "deadline": ["Tanggal tidak valid."],
+        })
+
+    def test_fraction_for_whole_unit_is_rejected(self):
+        response = self.post(target_value="2.5", unit="kali")
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(response.json(), {"target_value": ["Untuk satuan kali atau hari, isi dengan bilangan bulat."]})
+
+    def test_too_many_decimal_places_are_rejected(self):
+        response = self.post(target_value="1.234", unit="kg_co2e")
+
+        self.assertEqual(response.json(), {"target_value": ["Target maksimal 2 angka di belakang koma."]})
+
+    def test_deadline_before_start_is_rejected(self):
+        response = self.post(start_date="2026-11-10", deadline="2026-11-01")
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(response.json(), {"deadline": ["Deadline tidak boleh sebelum tanggal mulai."]})
+
+    def test_deadline_in_the_past_is_rejected(self):
+        response = self.post(start_date="2026-10-01", deadline="2026-10-25")
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(response.json(), {"deadline": ["Deadline tidak boleh di masa lalu."]})
+
+    def test_deadline_today_is_allowed(self):
+        response = self.post(deadline="2026-10-26")
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+
+    def test_too_many_checklist_items_are_rejected(self):
+        response = self.post(checklist=[f"Item {n}" for n in range(21)])
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(response.json(), {"checklist": ["Checklist maksimal 20 item."]})
+        self.assertFalse(Goal.objects.exists())
+
+    def test_too_long_checklist_label_is_rejected(self):
+        response = self.post(checklist=["a" * 121])
+
+        self.assertEqual(response.json(), {"checklist": ["Setiap item checklist maksimal 120 karakter."]})
+
+    def test_checklist_must_be_text(self):
+        response = self.post(checklist=[{"label": "Isi saldo"}])
+
+        self.assertEqual(response.json(), {"checklist": ["Setiap item checklist harus berupa teks."]})
+
+    def test_computed_fields_cannot_be_sent(self):
+        response = self.post(status="completed", completed_at="2026-10-01T00:00:00+07:00")
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        goal = Goal.objects.get()
+        self.assertEqual(goal.status, Goal.Status.ACTIVE)
+        self.assertIsNone(goal.completed_at)
+
+    def test_requires_login(self):
+        self.client.force_authenticate(user=None)
+
+        response = self.post()
+
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertFalse(Goal.objects.exists())
+
+
 class HabitCheckInApiTests(FrozenClockMixin, APITestCase):
     def setUp(self):
         super().setUp()

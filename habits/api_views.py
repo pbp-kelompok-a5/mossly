@@ -11,7 +11,7 @@ from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
 
 from . import services
-from .serializers import HabitSerializer, HabitWriteSerializer, GoalSerializer
+from .serializers import HabitSerializer, HabitWriteSerializer, GoalSerializer, GoalWriteSerializer
 from .models import Goal, Habit # Goal untuk validasi kategori
 
 # Daftar habit + ringkasan habit hari ini, atau buat habit baru
@@ -114,10 +114,22 @@ def habit_undo_check_in(request, pk):
     services.undo_check_in(habit)
     return Response({"habit": _habit_payload(habit)})
 
-# Daftar goal + progres dan status terbaru
-@api_view(["GET"])
+# Daftar goal + progres dan status terbaru, atau buat goal baru
+@api_view(["GET", "POST"])
 def goal_list(request):
-    """GET /api/v1/goals/?category= — daftar goal milik pengguna."""
+    """GET /api/v1/goals/?category= — daftar goal milik pengguna.
+    POST /api/v1/goals/ — buat goal baru beserta checklist-nya.
+    """
+    if request.method == "POST":
+        serializer = GoalWriteSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)  # gagal → 400 berisi pesan per field
+        goal = serializer.save(user=request.user)
+        # Sama dengan goal_create di web: sesuaikan status setelah disimpan.
+        services.refresh_goal_after_edit(goal)
+        goal = Goal.objects.prefetch_related("checklist_items", "progress_logs").get(pk=goal.pk)
+        data = GoalSerializer(goal, context={"today": services.local_today()}).data
+        return Response(data, status=status.HTTP_201_CREATED)
+
     today = services.local_today()
     category = request.query_params.get("category", "")
     if category and category not in Goal.Category.values:
