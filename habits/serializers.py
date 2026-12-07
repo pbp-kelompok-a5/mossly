@@ -1,10 +1,14 @@
 """Serializer DRF modul Sustainable Habit & Goal Tracker."""
 from decimal import Decimal
 
+from django.utils.html import strip_tags
 from rest_framework import serializers
 
 from . import services
+from .display import ICON_TINTS
 from .models import Habit, Goal, GoalChecklistItem
+
+ALL_WEEKDAYS = list(range(7))  # 0 = Senin
 
 
 class HabitSerializer(serializers.ModelSerializer):
@@ -49,6 +53,74 @@ class HabitSerializer(serializers.ModelSerializer):
 
     def get_next_milestone(self, habit):
         return services.next_milestone(self.get_current_streak(habit))
+
+
+class HabitWriteSerializer(serializers.ModelSerializer):
+    """Input untuk membuat (dan nanti mengubah) habit.
+
+    Aturan dan pesan error sama dengan HabitForm di web. tint, frequency_type,
+    dan start_date tidak diterima dari aplikasi karena dihitung server.
+    Balasan ke aplikasi memakai HabitSerializer, bukan serializer ini.
+    """
+
+    # Daftar angka hari 0-6; hari ganda dirapikan karena hasilnya berupa set.
+    weekdays = serializers.MultipleChoiceField(
+        choices=ALL_WEEKDAYS,
+        allow_empty=False,
+        error_messages={
+            "required": "Pilih minimal satu hari.",
+            "null": "Pilih minimal satu hari.",
+            "empty": "Pilih minimal satu hari.",
+            "not_a_list": "Pilihan hari tidak valid.",
+            "invalid_choice": "Pilihan hari tidak valid.",
+        },
+    )
+
+    class Meta:
+        model = Habit
+        fields = ["name", "icon", "time_of_day", "weekdays"]
+        extra_kwargs = {
+            "name": {"error_messages": {
+                "required": "Nama habit wajib diisi.",
+                "blank": "Nama habit wajib diisi.",
+                "null": "Nama habit wajib diisi.",
+                "max_length": "Nama habit maksimal 80 karakter.",
+            }},
+            # Di model keduanya punya default, tapi di form web wajib dipilih.
+            "icon": {"required": True, "error_messages": {
+                "required": "Pilih satu ikon.",
+                "null": "Pilih satu ikon.",
+                "invalid_choice": "Pilihan ikon tidak valid.",
+            }},
+            "time_of_day": {"required": True, "error_messages": {
+                "required": "Pilih waktu check-in.",
+                "null": "Pilih waktu check-in.",
+                "invalid_choice": "Pilihan waktu tidak valid.",
+            }},
+        }
+
+    def validate_name(self, value):
+        # Sama dengan HabitForm.clean_name: buang tag HTML.
+        name = strip_tags(value).strip()
+        if not name:
+            raise serializers.ValidationError("Nama habit tidak boleh hanya berisi tag HTML.")
+        return name
+
+    def validate_weekdays(self, days):
+        # Sama dengan HabitForm.clean_weekdays: ketujuh hari disimpan sebagai
+        # habit harian (weekdays null), jadi "setiap hari" hanya punya satu bentuk.
+        days = sorted(days)
+        return None if len(days) == len(ALL_WEEKDAYS) else days
+
+    def validate(self, attrs):
+        if "weekdays" in attrs:
+            attrs["frequency_type"] = (
+                Habit.Frequency.DAILY if attrs["weekdays"] is None else Habit.Frequency.WEEKDAYS
+            )
+        if "icon" in attrs:
+            # Sama dengan HabitForm.save: warna mengikuti ikon.
+            attrs["tint"] = ICON_TINTS.get(attrs["icon"], Habit.Tint.MOSS_100)
+        return attrs
 
 
 class GoalChecklistItemSerializer(serializers.ModelSerializer):

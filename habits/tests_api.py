@@ -95,9 +95,118 @@ class HabitListApiTests(FrozenClockMixin, APITestCase):
         self.assertEqual([h["id"] for h in data["habits"]], [mine.pk])
         self.assertEqual(data["scheduled_today"], 1)
 
-    def test_post_is_not_allowed_yet(self):
-        response = self.client.post(self.url, {"name": "Baru"})
-        self.assertEqual(response.status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
+
+class HabitCreateApiTests(FrozenClockMixin, APITestCase):
+    url = reverse("habits_api:habit-list")
+
+    def setUp(self):
+        super().setUp()
+        self.user = make_user("tania")
+        self.client.force_authenticate(user=self.user)
+
+    def post(self, **fields):
+        data = {"name": "Bawa tumbler", "icon": "cup-soda", "time_of_day": "pagi", "weekdays": [0, 2, 4]}
+        data.update(fields)
+        return self.client.post(self.url, data, format="json")
+
+    def test_create_habit(self):
+        response = self.post(weekdays=[4, 0, 2])
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        habit = Habit.objects.get(user=self.user)
+        self.assertEqual(response.json(), {
+            "id": habit.pk,
+            "name": "Bawa tumbler",
+            "icon": "cup-soda",
+            "tint": "moss-200",  # dari ICON_TINTS
+            "time_of_day": "pagi",
+            "frequency_type": "weekdays",
+            "weekdays": [0, 2, 4],  # diurutkan
+            "start_date": "2026-10-26",
+            "is_scheduled_today": True,  # TODAY hari Senin (0)
+            "is_done_today": False,
+            "current_streak": 0,
+            "longest_streak": 0,
+            "next_milestone": 3,
+        })
+
+    def test_all_days_become_daily(self):
+        response = self.post(weekdays=[6, 5, 4, 3, 2, 1, 0])
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(response.json()["frequency_type"], "daily")
+        self.assertIsNone(response.json()["weekdays"])
+
+    def test_duplicate_days_are_merged(self):
+        # Tujuh angka yang sama tetap satu hari, bukan "setiap hari".
+        response = self.post(weekdays=[0, 0, 0, 0, 0, 0, 0])
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(response.json()["frequency_type"], "weekdays")
+        self.assertEqual(response.json()["weekdays"], [0])
+
+    def test_html_is_removed_from_name(self):
+        response = self.post(name="<b>Bawa tumbler</b>")
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(Habit.objects.get().name, "Bawa tumbler")
+
+    def test_name_with_only_html_is_rejected(self):
+        response = self.post(name="<b></b>")
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(response.json(), {"name": ["Nama habit tidak boleh hanya berisi tag HTML."]})
+
+    def test_name_too_long_is_rejected(self):
+        response = self.post(name="a" * 81)
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(response.json(), {"name": ["Nama habit maksimal 80 karakter."]})
+
+    def test_missing_fields_are_rejected(self):
+        response = self.client.post(self.url, {}, format="json")
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(response.json(), {
+            "name": ["Nama habit wajib diisi."],
+            "icon": ["Pilih satu ikon."],
+            "time_of_day": ["Pilih waktu check-in."],
+            "weekdays": ["Pilih minimal satu hari."],
+        })
+        self.assertFalse(Habit.objects.exists())
+
+    def test_invalid_choices_are_rejected(self):
+        response = self.post(icon="bintang", time_of_day="subuh", weekdays=[0, 7])
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(response.json(), {
+            "icon": ["Pilihan ikon tidak valid."],
+            "time_of_day": ["Pilihan waktu tidak valid."],
+            "weekdays": ["Pilihan hari tidak valid."],
+        })
+
+    def test_empty_weekdays_are_rejected(self):
+        response = self.post(weekdays=[])
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(response.json(), {"weekdays": ["Pilih minimal satu hari."]})
+
+    def test_computed_fields_cannot_be_sent(self):
+        response = self.post(tint="pink-100", frequency_type="daily", start_date="2020-01-01")
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        habit = Habit.objects.get()
+        self.assertEqual(habit.tint, "moss-200")
+        self.assertEqual(habit.frequency_type, "weekdays")
+        self.assertEqual(habit.start_date, TODAY)
+
+    def test_requires_login(self):
+        self.client.force_authenticate(user=None)
+
+        response = self.post()
+
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertFalse(Habit.objects.exists())
 
 
 class GoalListApiTests(FrozenClockMixin, APITestCase):

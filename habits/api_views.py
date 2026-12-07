@@ -5,18 +5,27 @@ settings.py.
 """
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.shortcuts import get_object_or_404
+from rest_framework import status
 from rest_framework.decorators import api_view
 from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
 
 from . import services
-from .serializers import HabitSerializer,  GoalSerializer
+from .serializers import HabitSerializer, HabitWriteSerializer, GoalSerializer
 from .models import Goal, Habit # Goal untuk validasi kategori
 
-# Daftar habit + ringkasan habit hari ini
-@api_view(["GET"])
+# Daftar habit + ringkasan habit hari ini, atau buat habit baru
+@api_view(["GET", "POST"])
 def habit_list(request):
-    """GET /api/v1/habits/ — daftar habit milik pengguna + ringkasan hari ini."""
+    """GET /api/v1/habits/ — daftar habit milik pengguna + ringkasan hari ini.
+    POST /api/v1/habits/ — buat habit baru.
+    """
+    if request.method == "POST":
+        serializer = HabitWriteSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)  # gagal → 400 berisi pesan per field
+        habit = serializer.save(user=request.user)
+        return Response(_habit_payload(habit), status=status.HTTP_201_CREATED)
+
     today = services.local_today()
     habits = list(request.user.habits.all())
     checkins = services.checkins_by_habit(habits)
@@ -82,7 +91,7 @@ def goal_list(request):
         # Pesan sama dengan GoalForm, DRF menjawab sebagai 400.
         raise ValidationError({"category": ["Pilihan kategori tidak valid."]})
 
-    # Tidak ada background job, goal lewat deadline ditandai di sini (seperti web).
+    # Menandai goal lewat deadline
     services.expire_overdue_goals(request.user.goals.all(), today)
     goals = request.user.goals.prefetch_related("checklist_items", "progress_logs")
     if category:
