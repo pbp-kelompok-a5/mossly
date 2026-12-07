@@ -3,13 +3,15 @@
 Autentikasi dan permission default (token + session, wajib login) diatur di
 settings.py.
 """
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.shortcuts import get_object_or_404
 from rest_framework.decorators import api_view
 from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
 
 from . import services
 from .serializers import HabitSerializer,  GoalSerializer
-from .models import Goal # validasi kategori
+from .models import Goal, Habit # Goal untuk validasi kategori
 
 # Daftar habit + ringkasan habit hari ini
 @api_view(["GET"])
@@ -29,6 +31,37 @@ def habit_list(request):
         "habits": serializer.data,
     })
 
+
+
+def _habit_payload(habit):
+    """Satu habit dengan bentuk yang sama seperti satu baris di GET habits/.
+
+    Check-in dimuat ulang dari database, jadi status dan streak sudah
+    mencerminkan perubahan terakhir (check-in atau undo).
+    """
+    context = {
+        "today": services.local_today(),
+        "checkins": services.checkins_by_habit([habit]),
+    }
+    return HabitSerializer(habit, context=context).data
+
+
+# Check-in hari ini + milestone streak yang baru tercapai
+@api_view(["POST"])
+def habit_check_in(request, pk):
+    """POST /api/v1/habits/<id>/check-in/ — check-in untuk hari ini."""
+    habit = get_object_or_404(Habit, pk=pk, user=request.user)
+    try:
+        events = services.check_in(habit)
+    except DjangoValidationError as error:
+        # ValidationError milik Django tidak dikenali DRF (akan jadi 500),
+        # jadi diubah menjadi 400 dengan pesan dari services.py.
+        raise ValidationError({"detail": error.messages[0]})
+    days = sorted(event.milestone_days for event in events)
+    return Response({
+        "habit": _habit_payload(habit),
+        "milestones": [{"days": d} for d in days],
+    })
 
 # Daftar goal + progres dan status terbaru
 @api_view(["GET"])

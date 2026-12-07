@@ -10,7 +10,9 @@ from django.urls import reverse
 from rest_framework import status
 from rest_framework.test import APITestCase
 
-from habits.models import Goal, GoalChecklistItem, GoalProgressLog, Habit, HabitCheckIn
+from habits.models import (
+    Goal, GoalChecklistItem, GoalProgressLog, Habit, HabitCheckIn, SustainabilityEvent,
+)
 from habits.tests.helpers import FIXED_NOW, TODAY, FrozenClockMixin, days_ago, make_goal, make_habit, make_user
 
 
@@ -203,3 +205,90 @@ class GoalListApiTests(FrozenClockMixin, APITestCase):
         response = self.client.get(self.url, {"category": "ngawur"})
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
         self.assertEqual(response.json(), {"category": ["Pilihan kategori tidak valid."]})
+
+
+class HabitCheckInApiTests(FrozenClockMixin, APITestCase):
+    def setUp(self):
+        super().setUp()
+        self.user = make_user("tania")
+        self.habit = make_habit(self.user)
+        self.client.force_authenticate(user=self.user)
+
+    def url(self, habit):
+        return reverse("habits_api:habit-check-in", args=[habit.pk])
+
+    def check_in_before(self, *days_back):
+        for n in days_back:
+            HabitCheckIn.objects.create(habit=self.habit, checkin_date=days_ago(n))
+
+    def test_check_in_today(self):
+        response = self.client.post(self.url(self.habit))
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        data = response.json()
+        self.assertEqual(data["milestones"], [])
+        self.assertEqual(data["habit"]["id"], self.habit.pk)
+        self.assertTrue(data["habit"]["is_done_today"])
+        self.assertEqual(data["habit"]["current_streak"], 1)
+        self.assertTrue(HabitCheckIn.objects.filter(habit=self.habit, checkin_date=TODAY).exists())
+
+    def test_reaching_a_milestone_is_reported(self):
+        self.check_in_before(2, 1)
+
+        data = self.client.post(self.url(self.habit)).json()
+
+        self.assertEqual(data["milestones"], [{"days": 3}])
+        self.assertEqual(data["habit"]["current_streak"], 3)
+        self.assertEqual(data["habit"]["next_milestone"], 7)
+        # Event untuk Dashboard tetap tercatat, karena check-in lewat services.check_in.
+        self.assertTrue(SustainabilityEvent.objects.filter(habit=self.habit, milestone_days=3).exists())
+
+    def test_several_milestones_are_sorted(self):
+        self.check_in_before(6, 5, 4, 3, 2, 1)
+
+        data = self.client.post(self.url(self.habit)).json()
+
+        self.assertEqual(data["milestones"], [{"days": 3}, {"days": 7}])
+
+    def test_second_check_in_is_harmless(self):
+        self.check_in_before(2, 1)
+        self.client.post(self.url(self.habit))
+
+        response = self.client.post(self.url(self.habit))
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.json()["milestones"], [])  # milestone tidak dikirim dua kali
+        self.assertEqual(HabitCheckIn.objects.filter(habit=self.habit, checkin_date=TODAY).count(), 1)
+
+    def test_habit_not_scheduled_today_is_rejected(self):
+        # TODAY hari Senin (0); habit ini hanya hari Selasa (1).
+        tuesday_only = make_habit(self.user, frequency_type=Habit.Frequency.WEEKDAYS, weekdays=[1])
+
+        response = self.client.post(self.url(tuesday_only))
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        # detail berupa string, supaya aplikasi bisa langsung menampilkannya.
+        self.assertEqual(response.json(), {"detail": "Habit ini tidak dijadwalkan pada hari tersebut."})
+        self.assertFalse(tuesday_only.checkins.exists())
+
+    def test_requires_login(self):
+        self.client.force_authenticate(user=None)
+        response = self.client.post(self.url(self.habit))
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertFalse(self.habit.checkins.exists())
+
+    def test_other_users_habit_is_not_found(self):
+        other = make_habit(make_user("orang_lain"))
+
+        response = self.client.post(self.url(other))
+
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+        self.assertFalse(other.checkins.exists())
+
+    def test_missing_habit_is_not_found(self):
+        response = self.client.post(reverse("habits_api:habit-check-in", args=[99999]))
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_get_is_not_allowed(self):
+        response = self.client.get(self.url(self.habit))
+        self.assertEqual(response.status_code, status.HTTP_405_METHOD_NOT_ALLOWED)

@@ -5,5 +5,6 @@ from . import api_views
 app_name = "habits_api"
 urlpatterns = [
     path("habits/", api_views.habit_list, name="habit-list"),
+    path("habits/<int:pk>/check-in/", api_views.habit_check_in, name="habit-check-in"),
     path("goals/", api_views.goal_list, name="goal-list"),
 ]
