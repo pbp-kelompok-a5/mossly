@@ -384,7 +384,7 @@ class GoalListApiTests(FrozenClockMixin, APITestCase):
         goal = make_goal(self.user)  # target 20 kali, deadline 4 hari lagi
         GoalProgressLog.objects.create(goal=goal, amount=Decimal("7"))
         GoalProgressLog.objects.create(goal=goal, amount=Decimal("5"))
-        done = GoalChecklistItem.objects.create(goal=goal, label="Cek jadwal KRL", is_done=True)
+        done = GoalChecklistItem.objects.create(goal=goal, label="Cek jadwal KRL", is_done=True, done_at=FIXED_NOW)
         todo = GoalChecklistItem.objects.create(goal=goal, label="Isi saldo", position=1)
 
         response = self.client.get(self.url)
@@ -405,8 +405,8 @@ class GoalListApiTests(FrozenClockMixin, APITestCase):
             "is_near_deadline": True,
             "completed_at": None,
             "checklist": [
-                {"id": done.pk, "label": "Cek jadwal KRL", "is_done": True},
-                {"id": todo.pk, "label": "Isi saldo", "is_done": False},
+                {"id": done.pk, "label": "Cek jadwal KRL", "is_done": True, "done_at": "2026-10-26T12:00:00+07:00"},
+                {"id": todo.pk, "label": "Isi saldo", "is_done": False, "done_at": None},
             ],
         }])
 
@@ -509,8 +509,8 @@ class GoalCreateApiTests(FrozenClockMixin, APITestCase):
             "is_near_deadline": False,
             "completed_at": None,
             "checklist": [
-                {"id": first.pk, "label": "Isi saldo kartu", "is_done": False},
-                {"id": second.pk, "label": "Cek jadwal KRL", "is_done": False},
+                {"id": first.pk, "label": "Isi saldo kartu", "is_done": False, "done_at": None},
+                {"id": second.pk, "label": "Cek jadwal KRL", "is_done": False, "done_at": None},
             ],
         })
         self.assertEqual([first.position, second.position], [0, 1])
@@ -627,6 +627,96 @@ class GoalCreateApiTests(FrozenClockMixin, APITestCase):
 
         self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
         self.assertFalse(Goal.objects.exists())
+
+
+class GoalDetailApiTests(FrozenClockMixin, APITestCase):
+    def setUp(self):
+        super().setUp()
+        self.user = make_user("tania")
+        self.goal = make_goal(self.user)  # target 20 kali, deadline 4 hari lagi
+        self.client.force_authenticate(user=self.user)
+
+    def url(self, goal):
+        return reverse("habits_api:goal-detail", args=[goal.pk])
+
+    def test_get_detail_with_progress_logs(self):
+        older = GoalProgressLog.objects.create(
+            goal=self.goal, amount=Decimal("7"), note="Ke kampus PP", logged_at=FIXED_NOW - timedelta(days=2)
+        )
+        newer = GoalProgressLog.objects.create(
+            goal=self.goal, amount=Decimal("5"), logged_at=FIXED_NOW - timedelta(hours=1)
+        )
+        item = GoalChecklistItem.objects.create(goal=self.goal, label="Isi saldo", is_done=True, done_at=FIXED_NOW)
+
+        response = self.client.get(self.url(self.goal))
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.json(), {
+            "id": self.goal.pk,
+            "title": "Naik transportasi umum 20 kali",
+            "category": "transportasi",
+            "target_value": 20.0,
+            "unit": "kali",
+            "start_date": days_ago(25).isoformat(),
+            "deadline": (TODAY + timedelta(days=4)).isoformat(),
+            "status": "active",
+            "progress": 12.0,
+            "percent": 60,
+            "days_left": 4,
+            "is_near_deadline": True,
+            "completed_at": None,
+            "checklist": [
+                {"id": item.pk, "label": "Isi saldo", "is_done": True, "done_at": "2026-10-26T12:00:00+07:00"},
+            ],
+            # Terbaru dulu; amount berupa angka; note boleh kosong.
+            "progress_logs": [
+                {"id": newer.pk, "amount": 5.0, "note": "", "logged_at": "2026-10-26T11:00:00+07:00"},
+                {"id": older.pk, "amount": 7.0, "note": "Ke kampus PP", "logged_at": "2026-10-24T12:00:00+07:00"},
+            ],
+        })
+
+    def test_goal_without_logs(self):
+        data = self.client.get(self.url(self.goal)).json()
+
+        self.assertEqual(data["progress_logs"], [])
+        self.assertEqual(data["checklist"], [])
+
+    def test_overdue_goal_is_expired_and_saved(self):
+        overdue = make_goal(self.user, deadline=days_ago(1))
+
+        data = self.client.get(self.url(overdue)).json()
+
+        self.assertEqual(data["status"], "expired")
+        overdue.refresh_from_db()
+        self.assertEqual(overdue.status, Goal.Status.EXPIRED)
+
+    def test_requires_login(self):
+        self.client.force_authenticate(user=None)
+        response = self.client.get(self.url(self.goal))
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+    def test_other_users_goal_is_not_found(self):
+        # Goal orang lain yang lewat deadline juga tidak ikut diubah statusnya.
+        other = make_goal(make_user("orang_lain"), deadline=days_ago(1))
+
+        response = self.client.get(self.url(other))
+
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+        other.refresh_from_db()
+        self.assertEqual(other.status, Goal.Status.ACTIVE)
+
+    def test_missing_goal_is_not_found(self):
+        response = self.client.get(reverse("habits_api:goal-detail", args=[99999]))
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_edit_and_delete_are_web_only(self):
+        # Mengubah dan menghapus goal hanya di situs web.
+        patch = self.client.patch(self.url(self.goal), {"title": "Baru"}, format="json")
+        delete = self.client.delete(self.url(self.goal))
+
+        self.assertEqual(patch.status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
+        self.assertEqual(delete.status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
+        self.assertTrue(Goal.objects.filter(pk=self.goal.pk, title="Naik transportasi umum 20 kali").exists())
 
 
 class HabitCheckInApiTests(FrozenClockMixin, APITestCase):

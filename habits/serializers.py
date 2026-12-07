@@ -9,7 +9,7 @@ from rest_framework import serializers
 from . import services
 from .display import ICON_TINTS
 from .forms import CHECKLIST_LABEL_MAX, MAX_CHECKLIST_ITEMS
-from .models import Habit, Goal, GoalChecklistItem
+from .models import Habit, Goal, GoalChecklistItem, GoalProgressLog
 
 ALL_WEEKDAYS = list(range(7))  # 0 = Senin
 
@@ -131,7 +131,7 @@ class GoalChecklistItemSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = GoalChecklistItem
-        fields = ["id", "label", "is_done"]
+        fields = ["id", "label", "is_done", "done_at"]
 
 
 class GoalSerializer(serializers.ModelSerializer):
@@ -181,6 +181,29 @@ class GoalSerializer(serializers.ModelSerializer):
 
     def get_is_near_deadline(self, goal):
         return services.is_near_deadline(goal, self._progress(goal), self.context["today"])
+
+
+class GoalProgressLogSerializer(serializers.ModelSerializer):
+    """Satu catatan progres goal."""
+
+    amount = serializers.DecimalField(max_digits=8, decimal_places=2, coerce_to_string=False)
+
+    class Meta:
+        model = GoalProgressLog
+        fields = ["id", "amount", "note", "logged_at"]
+
+
+class GoalDetailSerializer(GoalSerializer):
+    """Satu goal seperti di daftar, ditambah semua log progres (terbaru dulu).
+
+    Urutan log mengikuti Meta.ordering GoalProgressLog. View wajib
+    mem-prefetch "progress_logs" dan mengirim context "today".
+    """
+
+    progress_logs = GoalProgressLogSerializer(many=True, read_only=True)
+
+    class Meta(GoalSerializer.Meta):
+        fields = GoalSerializer.Meta.fields + ["progress_logs"]
 
 
 class GoalWriteSerializer(serializers.ModelSerializer):

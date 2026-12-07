@@ -11,7 +11,9 @@ from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
 
 from . import services
-from .serializers import HabitSerializer, HabitWriteSerializer, GoalSerializer, GoalWriteSerializer
+from .serializers import (
+    HabitSerializer, HabitWriteSerializer, GoalSerializer, GoalDetailSerializer, GoalWriteSerializer,
+)
 from .models import Goal, Habit # Goal untuk validasi kategori
 
 # Daftar habit + ringkasan habit hari ini, atau buat habit baru
@@ -143,3 +145,18 @@ def goal_list(request):
         goals = goals.filter(category=category)
     serializer = GoalSerializer(goals, many=True, context={"today": today})
     return Response(serializer.data)
+
+
+# Detail goal + semua log progres
+@api_view(["GET"])
+def goal_detail(request, pk):
+    """GET /api/v1/goals/<id>/ — detail goal beserta log progresnya."""
+    today = services.local_today()
+    # Sama dengan goal_detail di web: tandai dulu kalau sudah lewat deadline.
+    services.expire_overdue_goals(Goal.objects.filter(pk=pk, user=request.user), today)
+    goal = get_object_or_404(
+        Goal.objects.prefetch_related("checklist_items", "progress_logs"),
+        pk=pk,
+        user=request.user,
+    )
+    return Response(GoalDetailSerializer(goal, context={"today": today}).data)

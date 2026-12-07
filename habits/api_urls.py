@@ -9,4 +9,5 @@ urlpatterns = [
     path("habits/<int:pk>/check-in/", api_views.habit_check_in, name="habit-check-in"),
     path("habits/<int:pk>/undo/", api_views.habit_undo_check_in, name="habit-undo"),
     path("goals/", api_views.goal_list, name="goal-list"),
+    path("goals/<int:pk>/", api_views.goal_detail, name="goal-detail"),
 ]
