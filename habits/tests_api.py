@@ -856,6 +856,99 @@ class GoalProgressApiTests(FrozenClockMixin, APITestCase):
         self.assertEqual(response.status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
 
 
+class GoalChecklistToggleApiTests(FrozenClockMixin, APITestCase):
+    def setUp(self):
+        super().setUp()
+        self.user = make_user("tania")
+        self.goal = make_goal(self.user)
+        self.item = GoalChecklistItem.objects.create(goal=self.goal, label="Isi saldo kartu")
+        self.client.force_authenticate(user=self.user)
+
+    def url(self, goal, item):
+        return reverse("habits_api:goal-checklist-toggle", args=[goal.pk, item.pk])
+
+    def test_toggle_marks_item_done(self):
+        response = self.client.post(self.url(self.goal, self.item))
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.json(), {
+            "id": self.item.pk,
+            "label": "Isi saldo kartu",
+            "is_done": True,
+            "done_at": "2026-10-26T12:00:00+07:00",
+        })
+        self.item.refresh_from_db()
+        self.assertTrue(self.item.is_done)
+
+    def test_toggle_again_marks_item_not_done(self):
+        self.client.post(self.url(self.goal, self.item))
+
+        response = self.client.post(self.url(self.goal, self.item))
+
+        self.assertEqual(response.json(), {
+            "id": self.item.pk, "label": "Isi saldo kartu", "is_done": False, "done_at": None,
+        })
+        self.item.refresh_from_db()
+        self.assertFalse(self.item.is_done)
+        self.assertIsNone(self.item.done_at)
+
+    def test_checklist_does_not_complete_goal(self):
+        # Semua item tercentang, tapi goal tetap aktif: selesai hanya lewat progres.
+        self.client.post(self.url(self.goal, self.item))
+
+        self.goal.refresh_from_db()
+        self.assertEqual(self.goal.status, Goal.Status.ACTIVE)
+        self.assertFalse(SustainabilityEvent.objects.exists())
+
+    def test_finished_goal_can_still_be_toggled(self):
+        expired = make_goal(self.user, status=Goal.Status.EXPIRED, deadline=days_ago(1))
+        item = GoalChecklistItem.objects.create(goal=expired, label="Cek jadwal KRL")
+
+        response = self.client.post(self.url(expired, item))
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertTrue(response.json()["is_done"])
+
+    def test_requires_login(self):
+        self.client.force_authenticate(user=None)
+
+        response = self.client.post(self.url(self.goal, self.item))
+
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+        self.item.refresh_from_db()
+        self.assertFalse(self.item.is_done)
+
+    def test_other_users_item_is_not_found(self):
+        other_goal = make_goal(make_user("orang_lain"))
+        other_item = GoalChecklistItem.objects.create(goal=other_goal, label="Punya orang lain")
+
+        response = self.client.post(self.url(other_goal, other_item))
+
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+        other_item.refresh_from_db()
+        self.assertFalse(other_item.is_done)
+
+    def test_item_from_another_goal_is_not_found(self):
+        # Goal kedua milik pengguna sendiri, tapi item-nya bukan bagian goal di URL.
+        second_goal = make_goal(self.user, title="Kurangi plastik")
+
+        response = self.client.post(self.url(second_goal, self.item))
+
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+        self.item.refresh_from_db()
+        self.assertFalse(self.item.is_done)
+
+    def test_missing_item_is_not_found(self):
+        response = self.client.post(
+            reverse("habits_api:goal-checklist-toggle", args=[self.goal.pk, 99999])
+        )
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_get_is_not_allowed(self):
+        response = self.client.get(self.url(self.goal, self.item))
+        self.assertEqual(response.status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
+
+
 class HabitCheckInApiTests(FrozenClockMixin, APITestCase):
     def setUp(self):
         super().setUp()

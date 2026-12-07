@@ -11,4 +11,9 @@ urlpatterns = [
     path("goals/", api_views.goal_list, name="goal-list"),
     path("goals/<int:pk>/", api_views.goal_detail, name="goal-detail"),
     path("goals/<int:pk>/progress/", api_views.goal_log_progress, name="goal-progress"),
+    path(
+        "goals/<int:pk>/checklist/<int:item_id>/toggle/",
+        api_views.goal_checklist_toggle,
+        name="goal-checklist-toggle",
+    ),
 ]

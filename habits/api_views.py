@@ -13,9 +13,9 @@ from rest_framework.response import Response
 from . import services
 from .serializers import (
     HabitSerializer, HabitWriteSerializer, GoalSerializer, GoalDetailSerializer,
-    GoalProgressSerializer, GoalWriteSerializer,
+    GoalChecklistItemSerializer, GoalProgressSerializer, GoalWriteSerializer,
 )
-from .models import Goal, Habit # Goal untuk validasi kategori
+from .models import Goal, GoalChecklistItem, Habit # Goal untuk validasi kategori
 
 # Daftar habit + ringkasan habit hari ini, atau buat habit baru
 @api_view(["GET", "POST"])
@@ -187,3 +187,16 @@ def goal_log_progress(request, pk):
         },
         status=status.HTTP_201_CREATED,
     )
+
+
+# Centang / batal centang satu item checklist
+@api_view(["POST"])
+def goal_checklist_toggle(request, pk, item_id):
+    """POST /api/v1/goals/<id>/checklist/<item_id>/toggle/ — balik status item."""
+    # Item harus milik goal di URL, dan goal-nya milik pengguna
+    item = get_object_or_404(
+        GoalChecklistItem, pk=item_id, goal__pk=pk, goal__user=request.user
+    )
+    # Mengisi atau mengosongkan done_at; checklist tidak mengubah status goal
+    services.toggle_checklist_item(item)
+    return Response(GoalChecklistItemSerializer(item).data)
