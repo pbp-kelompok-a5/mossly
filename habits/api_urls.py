@@ -6,5 +6,6 @@ app_name = "habits_api"
 urlpatterns = [
     path("habits/", api_views.habit_list, name="habit-list"),
     path("habits/<int:pk>/check-in/", api_views.habit_check_in, name="habit-check-in"),
+    path("habits/<int:pk>/undo/", api_views.habit_undo_check_in, name="habit-undo"),
     path("goals/", api_views.goal_list, name="goal-list"),
 ]

@@ -292,3 +292,83 @@ class HabitCheckInApiTests(FrozenClockMixin, APITestCase):
     def test_get_is_not_allowed(self):
         response = self.client.get(self.url(self.habit))
         self.assertEqual(response.status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
+
+
+class HabitUndoApiTests(FrozenClockMixin, APITestCase):
+    def setUp(self):
+        super().setUp()
+        self.user = make_user("tania")
+        self.habit = make_habit(self.user)
+        self.client.force_authenticate(user=self.user)
+
+    def url(self, habit):
+        return reverse("habits_api:habit-undo", args=[habit.pk])
+
+    def check_in(self, *days_back):
+        for n in days_back:
+            HabitCheckIn.objects.create(habit=self.habit, checkin_date=days_ago(n))
+
+    def test_undo_today(self):
+        self.check_in(2, 1, 0)
+
+        response = self.client.post(self.url(self.habit))
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        data = response.json()
+        self.assertEqual(list(data), ["habit"])  # undo tidak mengirim milestones
+        self.assertEqual(data["habit"]["id"], self.habit.pk)
+        self.assertFalse(data["habit"]["is_done_today"])
+        # Hari ini belum check-in tidak memutus streak: tetap 2 dari kemarin.
+        self.assertEqual(data["habit"]["current_streak"], 2)
+        self.assertFalse(HabitCheckIn.objects.filter(habit=self.habit, checkin_date=TODAY).exists())
+
+    def test_only_todays_check_in_is_removed(self):
+        self.check_in(2, 1, 0)
+
+        self.client.post(self.url(self.habit))
+
+        self.assertEqual(
+            sorted(self.habit.checkins.values_list("checkin_date", flat=True)),
+            [days_ago(2), days_ago(1)],
+        )
+
+    def test_undo_without_check_in_is_harmless(self):
+        response = self.client.post(self.url(self.habit))
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertFalse(response.json()["habit"]["is_done_today"])
+
+    def test_milestone_event_is_kept(self):
+        # Event yang sudah dikirim ke Dashboard tidak ditarik kembali.
+        self.check_in(2, 1)
+        self.client.post(reverse("habits_api:habit-check-in", args=[self.habit.pk]))
+
+        self.client.post(self.url(self.habit))
+
+        self.assertTrue(SustainabilityEvent.objects.filter(habit=self.habit, milestone_days=3).exists())
+
+    def test_requires_login(self):
+        self.check_in(0)
+        self.client.force_authenticate(user=None)
+
+        response = self.client.post(self.url(self.habit))
+
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertTrue(self.habit.checkins.filter(checkin_date=TODAY).exists())
+
+    def test_other_users_habit_is_not_found(self):
+        other = make_habit(make_user("orang_lain"))
+        HabitCheckIn.objects.create(habit=other, checkin_date=TODAY)
+
+        response = self.client.post(self.url(other))
+
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+        self.assertTrue(other.checkins.filter(checkin_date=TODAY).exists())
+
+    def test_missing_habit_is_not_found(self):
+        response = self.client.post(reverse("habits_api:habit-undo", args=[99999]))
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_get_is_not_allowed(self):
+        response = self.client.get(self.url(self.habit))
+        self.assertEqual(response.status_code, status.HTTP_405_METHOD_NOT_ALLOWED)

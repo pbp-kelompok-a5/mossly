@@ -63,6 +63,15 @@ def habit_check_in(request, pk):
         "milestones": [{"days": d} for d in days],
     })
 
+
+# Batalkan check-in hari ini
+@api_view(["POST"])
+def habit_undo_check_in(request, pk):
+    """POST /api/v1/habits/<id>/undo/ — hapus check-in hari ini (aman diulang)."""
+    habit = get_object_or_404(Habit, pk=pk, user=request.user)
+    services.undo_check_in(habit)
+    return Response({"habit": _habit_payload(habit)})
+
 # Daftar goal + progres dan status terbaru
 @api_view(["GET"])
 def goal_list(request):
