@@ -3,7 +3,7 @@
 from django.contrib.auth import get_user_model
 from rest_framework import serializers
 
-from .models import Thread
+from .models import Reply, Thread
 
 
 class ThreadAuthorSerializer(serializers.ModelSerializer):
@@ -44,3 +44,30 @@ class ThreadFeedQuerySerializer(serializers.Serializer):
     )
     author = serializers.CharField(allow_blank=True, default="")
     page = serializers.IntegerField(min_value=1, default=1)
+
+
+class ThreadWriteSerializer(serializers.ModelSerializer):
+    category = serializers.ChoiceField(choices=["tips", "general"], default="general")
+
+    class Meta:
+        model = Thread
+        fields = ["title", "body", "category"]
+
+
+class ReplyWriteSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Reply
+        fields = ["body"]
+
+
+class ReplySerializer(serializers.ModelSerializer):
+    author = ThreadAuthorSerializer(read_only=True)
+
+    class Meta:
+        model = Reply
+        fields = ["id", "author", "body", "created_at"]
+        read_only_fields = fields
+
+
+class LikeStateSerializer(serializers.Serializer):
+    is_liked = serializers.BooleanField(required=True)

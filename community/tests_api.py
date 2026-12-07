@@ -226,10 +226,98 @@ class CommunityReadApiTests(APITestCase):
         response = self.client.get(self.list_url, {"page": 2})
         self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
 
-    def test_write_methods_are_not_enabled(self):
-        for url in [self.list_url, self.detail_url]:
-            for method in ["post", "patch", "delete"]:
-                with self.subTest(url=url, method=method):
-                    response = getattr(self.client, method)(url)
-                    self.assertEqual(response.status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
-        self.assertTrue(Thread.objects.filter(pk=self.thread.pk).exists())
+    def test_unsupported_methods_remain_disabled(self):
+        for url, method in [(self.list_url, "delete"), (self.list_url, "patch"),
+                            (self.detail_url, "post")]:
+            self.assertEqual(getattr(self.client, method)(url).status_code, 405)
+
+
+class CommunityWriteApiTests(CommunityReadApiTests):
+    def setUp(self):
+        super().setUp()
+        from django.core.cache import cache
+        cache.clear()
+        self.reply_url = reverse("community_api:thread-replies", args=[self.thread.pk])
+        self.like_url = reverse("community_api:thread-like", args=[self.thread.pk])
+
+    def test_create_edit_and_delete_with_cascade(self):
+        data = {"title": "Tips baru", "body": "Bawa botol", "category": "tips",
+                "author": self.other.pk, "is_auto_post": True}
+        created = self.client.post(self.list_url, data, format="json")
+        self.assertEqual(created.status_code, 201)
+        pk = created.json()["id"]
+        self.assertEqual(created.json()["author"]["id"], self.user.pk)
+        self.assertFalse(created.json()["is_auto_post"])
+        url = reverse("community_api:thread-detail", args=[pk])
+        self.assertEqual(self.client.patch(url, {"title": "Diperbarui"}, format="json").status_code, 200)
+        Reply.objects.create(thread_id=pk, author=self.other, body="Setuju")
+        ThreadLike.objects.create(thread_id=pk, user=self.other)
+        self.assertEqual(self.client.delete(url).status_code, 204)
+        self.assertFalse(Reply.objects.filter(thread_id=pk).exists())
+        self.assertFalse(ThreadLike.objects.filter(thread_id=pk).exists())
+
+    def test_ownership_and_auto_post_rules(self):
+        for method in ["patch", "delete"]:
+            self.assertEqual(getattr(self.client, method)(self.detail_url,
+                {"title": "Dilarang"}, format="json").status_code, 403)
+        post = Thread.objects.create(author=self.user, title="Badge", body="Hebat",
+                                     category="achievement", is_auto_post=True)
+        url = reverse("community_api:thread-detail", args=[post.pk])
+        self.assertEqual(self.client.patch(url, {"title": "Ubah"}, format="json").status_code, 403)
+        self.assertEqual(self.client.delete(url).status_code, 204)
+
+    def test_input_validation(self):
+        for data in [{"title": " ", "body": "Isi"},
+                     {"title": "Judul", "body": " "},
+                     {"title": "Judul", "body": "Isi", "category": "achievement"},
+                     {"title": "x" * 256, "body": "Isi"}]:
+            self.assertEqual(self.client.post(self.list_url, data, format="json").status_code, 400)
+        self.assertEqual(self.client.post(self.reply_url, {"body": " "}, format="json").status_code, 400)
+        self.assertEqual(self.client.post(self.like_url, {}, format="json").status_code, 400)
+
+    def test_idempotent_like_unlike_and_user_isolation(self):
+        for _ in range(2):
+            response = self.client.post(self.like_url, {"is_liked": True}, format="json")
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()["like_count"], 1)
+            self.assertTrue(response.json()["is_liked"])
+        ThreadLike.objects.create(thread=self.thread, user=self.other)
+        for _ in range(2):
+            response = self.client.post(self.like_url, {"is_liked": False}, format="json")
+            self.assertEqual(response.json()["like_count"], 1)
+            self.assertFalse(response.json()["is_liked"])
+
+    def test_reply_creation_identity_and_pagination(self):
+        response = self.client.post(self.reply_url,
+            {"body": "Setuju", "author": self.other.pk}, format="json")
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.json()["author"]["id"], self.user.pk)
+        for n in range(20):
+            Reply.objects.create(thread=self.thread, author=self.other, body=str(n))
+        first = self.client.get(self.reply_url).json()
+        second = self.client.get(self.reply_url, {"page": 2}).json()
+        self.assertEqual(len(first["results"]), 20)
+        self.assertEqual(len(second["results"]), 1)
+        self.assertEqual(second["results"][0]["body"], "19")
+        self.assertEqual(self.client.get(self.reply_url, {"page": 3}).status_code, 404)
+        self.assertEqual(self.client.get(self.detail_url).json()["reply_count"], 21)
+
+    def test_new_routes_require_authentication(self):
+        self.client.force_authenticate(user=None)
+        for url in [self.reply_url, self.like_url]:
+            self.assertEqual(self.client.post(url, {"body": "Isi", "is_liked": True}, format="json").status_code, 401)
+
+    def test_rate_limit_and_no_store(self):
+        for _ in range(40):
+            response = self.client.post(self.like_url, {"is_liked": True}, format="json")
+            self.assertEqual(response.status_code, 200)
+            self.assertIn("no-store", response["Cache-Control"])
+        response = self.client.post(self.like_url, {"is_liked": True}, format="json")
+        self.assertEqual(response.status_code, 429)
+        self.assertIn("Retry-After", response)
+
+    def test_feed_query_count_is_bounded(self):
+        for n in range(8):
+            Thread.objects.create(author=self.other, title=str(n), body="Isi")
+        with self.assertNumQueries(2):
+            self.assertEqual(self.client.get(self.list_url).status_code, 200)
