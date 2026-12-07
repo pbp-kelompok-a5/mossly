@@ -55,6 +55,39 @@ def _habit_payload(habit):
     return HabitSerializer(habit, context=context).data
 
 
+def _habit_detail_payload(habit):
+    """Satu habit + statistik bulan berjalan, sama dengan halaman detail di web."""
+    today = services.local_today()
+    checkins = services.checkins_by_habit([habit])
+    data = HabitSerializer(habit, context={"today": today, "checkins": checkins}).data
+    stats = services.habit_month_stats(habit, checkins[habit.pk], today.year, today.month, today)
+    data["month_stats"] = {
+        "month": today.strftime("%Y-%m"),
+        "done": stats["done"],
+        "scheduled": stats["scheduled"],
+        "rate": stats["rate"],  
+        "longest": stats["longest"],
+    }
+    return data
+
+
+# Detail habit: lihat, ubah sebagian, atau hapus
+@api_view(["GET", "PATCH", "DELETE"])
+def habit_detail(request, pk):
+    """GET/PATCH/DELETE /api/v1/habits/<id>/ — detail, ubah, atau hapus habit."""
+    habit = get_object_or_404(Habit, pk=pk, user=request.user)
+    if request.method == "DELETE":
+        # Check-in ikut terhapus; event milestone di Dashboard tetap (SET_NULL).
+        habit.delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
+    if request.method == "PATCH":
+        # partial=True: field yang tidak dikirim tidak berubah, {} pun boleh.
+        serializer = HabitWriteSerializer(habit, data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+    return Response(_habit_detail_payload(habit))
+
+
 # Check-in hari ini + milestone streak yang baru tercapai
 @api_view(["POST"])
 def habit_check_in(request, pk):

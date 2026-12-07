@@ -209,6 +209,159 @@ class HabitCreateApiTests(FrozenClockMixin, APITestCase):
         self.assertFalse(Habit.objects.exists())
 
 
+class HabitDetailApiTests(FrozenClockMixin, APITestCase):
+    def setUp(self):
+        super().setUp()
+        self.user = make_user("tania")
+        self.habit = make_habit(self.user)  # harian, mulai 60 hari lalu
+        self.client.force_authenticate(user=self.user)
+
+    def url(self, habit):
+        return reverse("habits_api:habit-detail", args=[habit.pk])
+
+    def check_in(self, habit, *days_back):
+        for n in days_back:
+            HabitCheckIn.objects.create(habit=habit, checkin_date=days_ago(n))
+
+    # --- GET ---
+
+    def test_get_detail_with_month_stats(self):
+        self.check_in(self.habit, 2, 1, 0)
+
+        response = self.client.get(self.url(self.habit))
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.json(), {
+            "id": self.habit.pk,
+            "name": "Bawa tumbler",
+            "icon": "leaf",
+            "tint": "moss-100",
+            "time_of_day": "kapan_saja",
+            "frequency_type": "daily",
+            "weekdays": None,
+            "start_date": "2026-08-27",
+            "is_scheduled_today": True,
+            "is_done_today": True,
+            "current_streak": 3,
+            "longest_streak": 3,
+            "next_milestone": 7,
+            # 1-26 Oktober terjadwal semua, 3 di antaranya check-in: 3/26 = 12%.
+            "month_stats": {"month": "2026-10", "done": 3, "scheduled": 26, "rate": 12, "longest": 3},
+        })
+
+    def test_rate_is_null_without_scheduled_days(self):
+        # Mulai hari ini (Senin), tapi hanya dijadwalkan hari Selasa.
+        habit = make_habit(self.user, frequency_type=Habit.Frequency.WEEKDAYS, weekdays=[1], start_date=TODAY)
+
+        data = self.client.get(self.url(habit)).json()
+
+        self.assertEqual(data["month_stats"], {"month": "2026-10", "done": 0, "scheduled": 0, "rate": None, "longest": 0})
+
+    # --- PATCH ---
+
+    def test_patch_changes_only_sent_fields(self):
+        response = self.client.patch(self.url(self.habit), {"name": "Bawa tumbler ke kampus"}, format="json")
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.json()["name"], "Bawa tumbler ke kampus")
+        self.assertIn("month_stats", response.json())
+        self.habit.refresh_from_db()
+        self.assertEqual(self.habit.name, "Bawa tumbler ke kampus")
+        self.assertEqual(self.habit.icon, "leaf")
+        self.assertEqual(self.habit.frequency_type, "daily")
+
+    def test_patch_icon_updates_tint(self):
+        response = self.client.patch(self.url(self.habit), {"icon": "droplet"}, format="json")
+
+        self.assertEqual(response.json()["tint"], "pink-100")
+
+    def test_patch_weekdays_updates_schedule_and_stats(self):
+        response = self.client.patch(self.url(self.habit), {"weekdays": [1]}, format="json")
+
+        data = response.json()
+        self.assertEqual(data["frequency_type"], "weekdays")
+        self.assertEqual(data["weekdays"], [1])
+        self.assertFalse(data["is_scheduled_today"])
+        # Selasa di 1-26 Oktober 2026: tanggal 6, 13, 20.
+        self.assertEqual(data["month_stats"]["scheduled"], 3)
+
+    def test_patch_all_days_becomes_daily(self):
+        habit = make_habit(self.user, frequency_type=Habit.Frequency.WEEKDAYS, weekdays=[1])
+
+        data = self.client.patch(self.url(habit), {"weekdays": [0, 1, 2, 3, 4, 5, 6]}, format="json").json()
+
+        self.assertEqual(data["frequency_type"], "daily")
+        self.assertIsNone(data["weekdays"])
+
+    def test_empty_patch_changes_nothing(self):
+        response = self.client.patch(self.url(self.habit), {}, format="json")
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.json()["name"], "Bawa tumbler")
+
+    def test_invalid_patch_is_rejected(self):
+        response = self.client.patch(self.url(self.habit), {"name": "<b></b>", "weekdays": []}, format="json")
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(response.json(), {
+            "name": ["Nama habit tidak boleh hanya berisi tag HTML."],
+            "weekdays": ["Pilih minimal satu hari."],
+        })
+        self.habit.refresh_from_db()
+        self.assertEqual(self.habit.name, "Bawa tumbler")
+
+    def test_put_is_not_allowed(self):
+        response = self.client.put(self.url(self.habit), {"name": "Baru"}, format="json")
+        self.assertEqual(response.status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
+
+    # --- DELETE ---
+
+    def test_delete_habit(self):
+        self.check_in(self.habit, 2, 1)
+        self.client.post(reverse("habits_api:habit-check-in", args=[self.habit.pk]))  # milestone 3 hari
+        event = SustainabilityEvent.objects.get(habit=self.habit)
+
+        response = self.client.delete(self.url(self.habit))
+
+        self.assertEqual(response.status_code, status.HTTP_204_NO_CONTENT)
+        self.assertEqual(response.content, b"")
+        self.assertFalse(Habit.objects.filter(pk=self.habit.pk).exists())
+        self.assertFalse(HabitCheckIn.objects.exists())
+        # Pencapaian di Dashboard tetap ada, hanya tautannya ke habit yang kosong.
+        event.refresh_from_db()
+        self.assertIsNone(event.habit)
+
+    # --- Akses ---
+
+    def test_requires_login(self):
+        self.client.force_authenticate(user=None)
+
+        self.assertEqual(self.client.get(self.url(self.habit)).status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertEqual(
+            self.client.patch(self.url(self.habit), {"name": "X"}, format="json").status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+        self.assertEqual(self.client.delete(self.url(self.habit)).status_code, status.HTTP_401_UNAUTHORIZED)
+        self.habit.refresh_from_db()
+        self.assertEqual(self.habit.name, "Bawa tumbler")
+
+    def test_other_users_habit_is_not_found(self):
+        other = make_habit(make_user("orang_lain"))
+
+        self.assertEqual(self.client.get(self.url(other)).status_code, status.HTTP_404_NOT_FOUND)
+        self.assertEqual(
+            self.client.patch(self.url(other), {"name": "Diambil alih"}, format="json").status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+        self.assertEqual(self.client.delete(self.url(other)).status_code, status.HTTP_404_NOT_FOUND)
+        other.refresh_from_db()
+        self.assertEqual(other.name, "Bawa tumbler")
+
+    def test_missing_habit_is_not_found(self):
+        response = self.client.get(reverse("habits_api:habit-detail", args=[99999]))
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+
 class GoalListApiTests(FrozenClockMixin, APITestCase):
     url = reverse("habits_api:goal-list")
 
