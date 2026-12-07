@@ -5,7 +5,7 @@ from rest_framework import serializers
 from rest_framework.settings import api_settings
 
 from carbon.models import TransportMode
-from .forms import LoginForm, RegisterForm
+from .forms import LoginForm, PreferencesForm, RegisterForm
 from .models import UserProfile
 
 
@@ -53,6 +53,23 @@ class LoginSerializer(serializers.Serializer):
             raise serializers.ValidationError(form_errors(form))
         attrs["user"] = form.get_user()
         return attrs
+
+
+class OnboardingSerializer(serializers.Serializer):
+    avatar = serializers.ChoiceField(choices=UserProfile.Avatar.choices)
+    primary_mode = serializers.IntegerField(required=False, allow_null=True, default=None, min_value=1)
+    focus_areas = serializers.ListField(
+        child=serializers.ChoiceField(choices=UserProfile.FocusArea.choices),
+        required=False, default=list, allow_empty=True,
+    )
+    share_achievements = serializers.BooleanField()
+
+    def validate(self, attrs):
+        # Reuse web validation, including active transport modes and duplicates.
+        form = PreferencesForm(data=attrs, instance=self.context["profile"])
+        if not form.is_valid():
+            raise serializers.ValidationError(form_errors(form))
+        return {name: form.cleaned_data[name] for name in form.Meta.fields}
 
 
 class TransportModeSummarySerializer(serializers.ModelSerializer):

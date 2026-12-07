@@ -1,13 +1,15 @@
 """Register, login, logout, dan profil untuk klien Flutter berbasis token."""
 from django.db import IntegrityError, transaction
 from django.views.decorators.cache import never_cache
+from django.utils import timezone
 from rest_framework import serializers, status
 from rest_framework.authtoken.models import Token
 from rest_framework.decorators import api_view, permission_classes
-from rest_framework.permissions import AllowAny
+from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 
-from .serializers import CurrentUserSerializer, LoginSerializer, RegisterSerializer
+from .serializers import CurrentUserSerializer, LoginSerializer, RegisterSerializer, OnboardingSerializer
+from .models import UserProfile
 from .views import get_profile
 
 
@@ -61,3 +63,24 @@ def logout(request):
 @api_view(["GET"])
 def me(request):
     return Response(current_user_data(request.user))
+
+
+@never_cache
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def onboarding(request):
+    get_profile(request.user)
+    with transaction.atomic():
+        profile = UserProfile.objects.select_for_update().get(user=request.user)
+        # Retrying a completed submission must not overwrite preferences/timestamp.
+        if not profile.is_onboarded:
+            serializer = OnboardingSerializer(data=request.data, context={"profile": profile})
+            serializer.is_valid(raise_exception=True)
+            for name, value in serializer.validated_data.items():
+                setattr(profile, name, value)
+            profile.is_onboarded = True
+            profile.onboarded_at = timezone.now()
+            profile.full_clean()
+            profile.save()
+        data = CurrentUserSerializer(profile).data
+    return Response(data)

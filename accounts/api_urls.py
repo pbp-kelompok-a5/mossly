@@ -5,6 +5,7 @@ from . import api_views
 
 app_name = "accounts_api"
 urlpatterns = [
+    path("onboarding/", api_views.onboarding, name="onboarding"),
     path("register/", api_views.register, name="register"),
     path("login/", api_views.login, name="login"),
     path("logout/", api_views.logout, name="logout"),
