@@ -1,4 +1,5 @@
 """Register, login, logout, dan profil untuk klien Flutter berbasis token."""
+from django.contrib.auth import get_user_model
 from django.db import IntegrityError, transaction
 from django.views.decorators.cache import never_cache
 from django.utils import timezone
@@ -8,7 +9,7 @@ from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 
-from .serializers import CurrentUserSerializer, LoginSerializer, RegisterSerializer, OnboardingSerializer
+from .serializers import CurrentUserSerializer, LoginSerializer, RegisterSerializer, OnboardingSerializer, ProfileUpdateSerializer, DeleteAccountSerializer
 from .models import UserProfile
 from .views import get_profile
 
@@ -60,9 +61,25 @@ def logout(request):
 
 
 @never_cache
-@api_view(["GET"])
+@api_view(["GET", "PATCH"])
+@permission_classes([IsAuthenticated])
 def me(request):
-    return Response(current_user_data(request.user))
+    if request.method == "GET":
+        return Response(current_user_data(request.user))
+    get_profile(request.user)
+    with transaction.atomic():
+        profile = UserProfile.objects.select_for_update().get(user=request.user)
+        if not profile.is_onboarded:
+            return Response({"detail": "Selesaikan onboarding terlebih dahulu."}, status=403)
+        serializer = ProfileUpdateSerializer(
+            data=request.data, partial=True, context={"profile": profile},
+        )
+        serializer.is_valid(raise_exception=True)
+        for name, value in serializer.validated_data.items():
+            setattr(profile, name, value)
+        profile.save()
+        data = CurrentUserSerializer(profile).data
+    return Response(data)
 
 
 @never_cache
@@ -84,3 +101,15 @@ def onboarding(request):
             profile.save()
         data = CurrentUserSerializer(profile).data
     return Response(data)
+
+
+@never_cache
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def delete_account(request):
+    with transaction.atomic():
+        user = get_user_model().objects.select_for_update().get(pk=request.user.pk)
+        serializer = DeleteAccountSerializer(data=request.data, context={"user": user})
+        serializer.is_valid(raise_exception=True)
+        user.delete()
+    return Response(status=status.HTTP_204_NO_CONTENT)

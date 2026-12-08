@@ -5,7 +5,7 @@ from rest_framework import serializers
 from rest_framework.settings import api_settings
 
 from carbon.models import TransportMode
-from .forms import LoginForm, PreferencesForm, RegisterForm
+from .forms import DeleteAccountForm, LoginForm, PreferencesForm, ProfileForm, RegisterForm
 from .models import UserProfile
 
 
@@ -70,6 +70,36 @@ class OnboardingSerializer(serializers.Serializer):
         if not form.is_valid():
             raise serializers.ValidationError(form_errors(form))
         return {name: form.cleaned_data[name] for name in form.Meta.fields}
+
+
+class ProfileUpdateSerializer(OnboardingSerializer):
+    display_name = serializers.CharField(max_length=80)
+
+    def validate(self, attrs):
+        profile = self.context["profile"]
+        data = {
+            "display_name": profile.display_name,
+            "avatar": profile.avatar,
+            "primary_mode": profile.primary_mode_id,
+            "focus_areas": profile.focus_areas,
+            "share_achievements": profile.share_achievements,
+            **attrs,
+        }
+        form = ProfileForm(data=data, instance=profile)
+        if not form.is_valid():
+            raise serializers.ValidationError(form_errors(form))
+        return {name: form.cleaned_data[name] for name in form.Meta.fields}
+
+
+class DeleteAccountSerializer(serializers.Serializer):
+    password = serializers.CharField(write_only=True, trim_whitespace=False)
+    confirm = serializers.BooleanField()
+
+    def validate(self, attrs):
+        form = DeleteAccountForm(self.context["user"], data=attrs)
+        if not form.is_valid():
+            raise serializers.ValidationError(form_errors(form))
+        return attrs
 
 
 class TransportModeSummarySerializer(serializers.ModelSerializer):
