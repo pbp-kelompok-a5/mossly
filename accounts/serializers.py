@@ -5,7 +5,7 @@ from rest_framework import serializers
 from rest_framework.settings import api_settings
 
 from carbon.models import TransportMode
-from .forms import LoginForm, PreferencesForm, RegisterForm
+from .forms import DeleteAccountForm, LoginForm, PreferencesForm, ProfileForm, RegisterForm
 from .models import UserProfile
 
 
@@ -44,50 +44,11 @@ class RegisterSerializer(serializers.ModelSerializer):
 
 
 class LoginSerializer(serializers.Serializer):
-    # Older clients may still send username; mobile now sends email only.
-    email = serializers.EmailField(required=False)
-    username = serializers.CharField(required=False)
-    password = serializers.CharField(write_only=True, trim_whitespace=False, required=False)
-
-    email_failure = "Email atau kata sandi salah. Silakan coba lagi."
+    username = serializers.CharField()
+    password = serializers.CharField(write_only=True, trim_whitespace=False)
 
     def validate(self, attrs):
-        errors = {}
-        if "email" not in attrs and "username" not in attrs:
-            errors["email"] = ["Masukkan email."]
-            errors["username"] = ["Masukkan email atau username."]
-        if "password" not in attrs:
-            errors["password"] = ["Masukkan kata sandi."]
-        if errors:
-            raise serializers.ValidationError(errors)
-        if "email" in attrs and "username" in attrs:
-            raise serializers.ValidationError({
-                "non_field_errors": ["Gunakan satu identitas untuk masuk."],
-            })
-
-        credentials = {"password": attrs["password"]}
-        email_login = "email" in attrs
-        if email_login:
-            User = get_user_model()
-            try:
-                user = User.objects.get(email__iexact=attrs["email"])
-            except (User.DoesNotExist, User.MultipleObjectsReturned):
-                # User.email on legacy accounts has no unique constraint. Never
-                # pick an arbitrary account or fall back to a matching username.
-                User().set_password(attrs["password"])
-                raise serializers.ValidationError({
-                    "non_field_errors": [self.email_failure],
-                })
-            credentials["username"] = user.get_username()
-        else:
-            credentials["username"] = attrs["username"]
-        form = LoginForm(request=self.context.get("request"), data=credentials)
-        if email_login:
-            form.error_messages = {
-                **form.error_messages,
-                "invalid_login": self.email_failure,
-                "inactive": self.email_failure,
-            }
+        form = LoginForm(request=self.context.get("request"), data=attrs)
         if not form.is_valid():
             raise serializers.ValidationError(form_errors(form))
         attrs["user"] = form.get_user()
@@ -109,6 +70,36 @@ class OnboardingSerializer(serializers.Serializer):
         if not form.is_valid():
             raise serializers.ValidationError(form_errors(form))
         return {name: form.cleaned_data[name] for name in form.Meta.fields}
+
+
+class ProfileUpdateSerializer(OnboardingSerializer):
+    display_name = serializers.CharField(max_length=80)
+
+    def validate(self, attrs):
+        profile = self.context["profile"]
+        data = {
+            "display_name": profile.display_name,
+            "avatar": profile.avatar,
+            "primary_mode": profile.primary_mode_id,
+            "focus_areas": profile.focus_areas,
+            "share_achievements": profile.share_achievements,
+            **attrs,
+        }
+        form = ProfileForm(data=data, instance=profile)
+        if not form.is_valid():
+            raise serializers.ValidationError(form_errors(form))
+        return {name: form.cleaned_data[name] for name in form.Meta.fields}
+
+
+class DeleteAccountSerializer(serializers.Serializer):
+    password = serializers.CharField(write_only=True, trim_whitespace=False)
+    confirm = serializers.BooleanField()
+
+    def validate(self, attrs):
+        form = DeleteAccountForm(self.context["user"], data=attrs)
+        if not form.is_valid():
+            raise serializers.ValidationError(form_errors(form))
+        return attrs
 
 
 class TransportModeSummarySerializer(serializers.ModelSerializer):

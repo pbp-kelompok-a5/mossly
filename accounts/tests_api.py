@@ -292,5 +292,5 @@ class AccountsApiTests(APITestCase):
         self.authenticate()
         for url in [self.register_url, self.login_url, self.logout_url]:
             self.assertEqual(self.client.get(url).status_code, 405)
-        for method in [self.client.post, self.client.patch, self.client.delete]:
+        for method in [self.client.post, self.client.put, self.client.delete]:
             self.assertEqual(method(self.me_url, {}, format="json").status_code, 405)
