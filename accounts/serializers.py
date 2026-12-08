@@ -44,11 +44,50 @@ class RegisterSerializer(serializers.ModelSerializer):
 
 
 class LoginSerializer(serializers.Serializer):
-    username = serializers.CharField()
-    password = serializers.CharField(write_only=True, trim_whitespace=False)
+    # Older clients may still send username; mobile now sends email only.
+    email = serializers.EmailField(required=False)
+    username = serializers.CharField(required=False)
+    password = serializers.CharField(write_only=True, trim_whitespace=False, required=False)
+
+    email_failure = "Email atau kata sandi salah. Silakan coba lagi."
 
     def validate(self, attrs):
-        form = LoginForm(request=self.context.get("request"), data=attrs)
+        errors = {}
+        if "email" not in attrs and "username" not in attrs:
+            errors["email"] = ["Masukkan email."]
+            errors["username"] = ["Masukkan email atau username."]
+        if "password" not in attrs:
+            errors["password"] = ["Masukkan kata sandi."]
+        if errors:
+            raise serializers.ValidationError(errors)
+        if "email" in attrs and "username" in attrs:
+            raise serializers.ValidationError({
+                "non_field_errors": ["Gunakan satu identitas untuk masuk."],
+            })
+
+        credentials = {"password": attrs["password"]}
+        email_login = "email" in attrs
+        if email_login:
+            User = get_user_model()
+            try:
+                user = User.objects.get(email__iexact=attrs["email"])
+            except (User.DoesNotExist, User.MultipleObjectsReturned):
+                # User.email on legacy accounts has no unique constraint. Never
+                # pick an arbitrary account or fall back to a matching username.
+                User().set_password(attrs["password"])
+                raise serializers.ValidationError({
+                    "non_field_errors": [self.email_failure],
+                })
+            credentials["username"] = user.get_username()
+        else:
+            credentials["username"] = attrs["username"]
+        form = LoginForm(request=self.context.get("request"), data=credentials)
+        if email_login:
+            form.error_messages = {
+                **form.error_messages,
+                "invalid_login": self.email_failure,
+                "inactive": self.email_failure,
+            }
         if not form.is_valid():
             raise serializers.ValidationError(form_errors(form))
         attrs["user"] = form.get_user()
