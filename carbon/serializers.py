@@ -1,4 +1,4 @@
-"""Kontrak JSON read-only untuk Carbon Checkpoint 1."""
+"""Kontrak JSON modul Carbon."""
 
 from rest_framework import serializers
 
@@ -30,6 +30,15 @@ class TripHistorySerializer(serializers.ModelSerializer):
         fields = (
             'id', 'date', 'origin', 'destination', 'mode_code', 'mode_display',
             'distance_km', 'emission_kg', 'duration_s', 'distance_source', 'note',
+        )
+        read_only_fields = fields
+
+
+class TripDetailSerializer(TripHistorySerializer):
+    class Meta(TripHistorySerializer.Meta):
+        fields = TripHistorySerializer.Meta.fields + (
+            'origin_lat', 'origin_lng', 'destination_lat', 'destination_lng',
+            'route_geometry',
         )
         read_only_fields = fields
 
